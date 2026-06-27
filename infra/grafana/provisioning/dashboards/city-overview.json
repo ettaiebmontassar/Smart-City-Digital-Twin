@@ -1,0 +1,93 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "links": [],
+  "liveNow": true,
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "tags": ["smart-city"],
+  "time": { "from": "now-6h", "to": "now" },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Smart City — Operations Overview",
+  "uid": "smartcity-overview",
+  "version": 1,
+  "panels": [
+    {
+      "id": 1, "type": "stat", "title": "Devices Online (2m)",
+      "datasource": { "type": "postgres", "uid": "timescaledb" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "fieldConfig": { "defaults": { "color": { "mode": "thresholds" },
+        "thresholds": { "steps": [ { "color": "red", "value": null }, { "color": "green", "value": 1 } ] } }, "overrides": [] },
+      "targets": [ { "refId": "A", "format": "table", "rawQuery": true,
+        "rawSql": "SELECT count(*) AS online FROM devices WHERE last_seen > now() - INTERVAL '2 minutes';" } ]
+    },
+    {
+      "id": 2, "type": "stat", "title": "Total Devices",
+      "datasource": { "type": "postgres", "uid": "timescaledb" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "targets": [ { "refId": "A", "format": "table", "rawQuery": true,
+        "rawSql": "SELECT count(*) AS total FROM devices;" } ]
+    },
+    {
+      "id": 3, "type": "stat", "title": "Open Alerts",
+      "datasource": { "type": "postgres", "uid": "timescaledb" },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "fieldConfig": { "defaults": { "color": { "mode": "thresholds" },
+        "thresholds": { "steps": [ { "color": "green", "value": null }, { "color": "yellow", "value": 1 }, { "color": "red", "value": 10 } ] } }, "overrides": [] },
+      "targets": [ { "refId": "A", "format": "table", "rawQuery": true,
+        "rawSql": "SELECT count(*) AS open FROM alerts WHERE status='open';" } ]
+    },
+    {
+      "id": 4, "type": "stat", "title": "Telemetry msgs / min",
+      "datasource": { "type": "postgres", "uid": "timescaledb" },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [ { "refId": "A", "format": "table", "rawQuery": true,
+        "rawSql": "SELECT count(*) AS msgs FROM telemetry WHERE time > now() - INTERVAL '1 minute';" } ]
+    },
+    {
+      "id": 5, "type": "timeseries", "title": "Air Quality (AQI) by District",
+      "datasource": { "type": "postgres", "uid": "timescaledb" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [ { "refId": "A", "format": "time_series", "rawQuery": true,
+        "rawSql": "SELECT bucket AS time, district AS metric, avg_value FROM telemetry_5m WHERE sensor_type='airquality' AND $__timeFilter(bucket) ORDER BY bucket;" } ]
+    },
+    {
+      "id": 6, "type": "timeseries", "title": "Traffic Congestion (%) by District",
+      "datasource": { "type": "postgres", "uid": "timescaledb" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [ { "refId": "A", "format": "time_series", "rawQuery": true,
+        "rawSql": "SELECT bucket AS time, district AS metric, avg_value FROM telemetry_5m WHERE sensor_type='traffic' AND $__timeFilter(bucket) ORDER BY bucket;" } ]
+    },
+    {
+      "id": 7, "type": "timeseries", "title": "Energy Demand (kW avg) by District",
+      "datasource": { "type": "postgres", "uid": "timescaledb" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [ { "refId": "A", "format": "time_series", "rawQuery": true,
+        "rawSql": "SELECT bucket AS time, district AS metric, avg_value FROM telemetry_5m WHERE sensor_type='energy' AND $__timeFilter(bucket) ORDER BY bucket;" } ]
+    },
+    {
+      "id": 8, "type": "piechart", "title": "Devices by Type",
+      "datasource": { "type": "postgres", "uid": "timescaledb" },
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 12 },
+      "targets": [ { "refId": "A", "format": "table", "rawQuery": true,
+        "rawSql": "SELECT sensor_type, count(*) AS value FROM devices GROUP BY sensor_type ORDER BY 2 DESC;" } ]
+    },
+    {
+      "id": 9, "type": "piechart", "title": "Open Alerts by Severity",
+      "datasource": { "type": "postgres", "uid": "timescaledb" },
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 12 },
+      "targets": [ { "refId": "A", "format": "table", "rawQuery": true,
+        "rawSql": "SELECT level, count(*) AS value FROM alerts WHERE status='open' GROUP BY level;" } ]
+    },
+    {
+      "id": 10, "type": "table", "title": "Recent Alerts",
+      "datasource": { "type": "postgres", "uid": "timescaledb" },
+      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 20 },
+      "targets": [ { "refId": "A", "format": "table", "rawQuery": true,
+        "rawSql": "SELECT created_at, level, rule, district, sensor_type, device_id, message, status FROM alerts ORDER BY created_at DESC LIMIT 50;" } ]
+    }
+  ]
+}

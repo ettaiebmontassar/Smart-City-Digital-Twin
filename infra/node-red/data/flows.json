@@ -1,0 +1,275 @@
+[
+  {
+    "id": "tab1",
+    "type": "tab",
+    "label": "Smart City Processing",
+    "disabled": false,
+    "info": "Ingest MQTT telemetry, validate, persist (batched) and evaluate business rules."
+  },
+  {
+    "id": "broker1",
+    "type": "mqtt-broker",
+    "name": "mosquitto",
+    "broker": "mosquitto",
+    "port": "1883",
+    "clientid": "node-red-sc",
+    "autoConnect": true,
+    "usetls": false,
+    "protocolVersion": "4",
+    "keepalive": "60",
+    "cleansession": true,
+    "birthTopic": "",
+    "birthQos": "0",
+    "birthPayload": "",
+    "closeTopic": "",
+    "closeQos": "0",
+    "closePayload": "",
+    "willTopic": "",
+    "willQos": "0",
+    "willPayload": ""
+  },
+  {
+    "id": "mqttin",
+    "type": "mqtt in",
+    "z": "tab1",
+    "name": "city/# (telemetry)",
+    "topic": "city/#",
+    "qos": "1",
+    "datatype": "json",
+    "broker": "broker1",
+    "nl": false,
+    "rap": true,
+    "rh": 0,
+    "inputs": 0,
+    "x": 150,
+    "y": 120,
+    "wires": [
+      [
+        "fvalidate"
+      ]
+    ]
+  },
+  {
+    "id": "fvalidate",
+    "type": "function",
+    "z": "tab1",
+    "name": "validate & normalize",
+    "func": "\n// Validate & normalize an incoming MQTT telemetry frame.\nconst p = msg.payload;\nif (!p || typeof p !== 'object' || !p.device_id) { return null; }\nconst parts = (msg.topic || '').split('/');   // city/{district}/{type}/{device}\nconst reading = {\n    ts: p.ts || new Date().toISOString(),\n    device_id: p.device_id,\n    district: p.district || parts[1] || 'unknown',\n    sensor_type: p.sensor_type || parts[2] || 'unknown',\n    value: (p.value === undefined ? null : p.value),\n    status: p.status || 'ok',\n    metrics: p.metrics || {}\n};\nmsg.reading = reading;\nreturn msg;\n",
+    "outputs": 1,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 380,
+    "y": 120,
+    "wires": [
+      [
+        "fbuffer",
+        "frules"
+      ]
+    ]
+  },
+  {
+    "id": "flush",
+    "type": "inject",
+    "z": "tab1",
+    "name": "flush every 2s",
+    "props": [
+      {
+        "p": "flush",
+        "v": "true",
+        "vt": "bool"
+      }
+    ],
+    "repeat": "2",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "x": 150,
+    "y": 200,
+    "wires": [
+      [
+        "fbuffer"
+      ]
+    ]
+  },
+  {
+    "id": "fbuffer",
+    "type": "function",
+    "z": "tab1",
+    "name": "batch buffer",
+    "func": "\n// Accumulate readings and flush as a batch (size- or time-triggered) to the\n// ingestion API. Keeps DB round-trips ~10/s instead of thousands.\nlet buf = flow.get('buf') || [];\nif (msg.flush === true) {\n    if (buf.length === 0) { return null; }\n    flow.set('buf', []);\n    return { payload: buf, headers: { 'Content-Type': 'application/json' } };\n}\nif (msg.reading) { buf.push(msg.reading); }\nif (buf.length >= 500) {\n    flow.set('buf', []);\n    return { payload: buf, headers: { 'Content-Type': 'application/json' } };\n}\nflow.set('buf', buf);\nreturn null;\n",
+    "outputs": 1,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 620,
+    "y": 160,
+    "wires": [
+      [
+        "httpInsert"
+      ]
+    ]
+  },
+  {
+    "id": "httpInsert",
+    "type": "http request",
+    "z": "tab1",
+    "name": "POST /ingest/telemetry",
+    "method": "POST",
+    "ret": "obj",
+    "paytoqs": "ignore",
+    "url": "http://ai-service:8000/ingest/telemetry",
+    "persist": true,
+    "tls": "",
+    "proxy": "",
+    "authType": "",
+    "x": 880,
+    "y": 160,
+    "wires": [
+      [
+        "insertDbg"
+      ]
+    ]
+  },
+  {
+    "id": "frules",
+    "type": "function",
+    "z": "tab1",
+    "name": "business rules",
+    "func": "\n// Business rules \u2192 raise alerts. A per-(device,rule) cooldown prevents flooding\n// the alerts table when a value sits above threshold for many frames.\nconst r = msg.reading;\nif (!r) { return null; }\nconst m = r.metrics || {};\nconst now = Date.now();\nconst COOLDOWN = 300000; // 5 min\n\nfunction fire(rule, level, message, value, threshold) {\n    const key = 'cd_' + r.device_id + ':' + rule;\n    const last = flow.get(key) || 0;\n    if (now - last < COOLDOWN) { return null; }\n    flow.set(key, now);\n    return { payload: {\n        device_id: r.device_id, district: r.district, sensor_type: r.sensor_type,\n        rule: rule, level: level, message: message, value: value, threshold: threshold\n    }, headers: { 'Content-Type': 'application/json' } };\n}\n\n// Track per-district parking occupancy to feed the aggregate \"area full\" rule.\nif (r.sensor_type === 'parking' && m.occupied !== undefined && m.occupied !== null) {\n    const pk = flow.get('parking') || {};\n    const d = pk[r.district] || {};\n    d[r.device_id] = m.occupied === 1 ? 1 : 0;\n    pk[r.district] = d;\n    flow.set('parking', pk);\n}\n\nlet out = null;\nswitch (r.sensor_type) {\n    case 'airquality':\n        if (m.aqi >= 250)      out = fire('high_pollution', 'critical', 'Hazardous air quality: AQI ' + m.aqi, m.aqi, 250);\n        else if (m.aqi >= 150) out = fire('high_pollution', 'high', 'Unhealthy air quality: AQI ' + m.aqi, m.aqi, 150);\n        break;\n    case 'traffic':\n        if (m.congestion >= 90) out = fire('traffic_congestion', 'high', 'Severe congestion ' + m.congestion + '% (avg speed ' + m.avg_speed + ' km/h)', m.congestion, 90);\n        break;\n    case 'water':\n        if (m.flow_rate >= 30 && m.pressure_bar <= 1.8) out = fire('water_leak', 'high', 'Suspected leak: ' + m.flow_rate + ' L/min @ ' + m.pressure_bar + ' bar', m.flow_rate, 30);\n        break;\n    case 'energy':\n        if (m.power_kw >= 40) out = fire('abnormal_energy', 'high', 'Abnormal power draw ' + m.power_kw + ' kW', m.power_kw, 40);\n        break;\n    case 'noise':\n        if (m.noise_db >= 90) out = fire('noise_pollution', 'medium', 'High noise level ' + m.noise_db + ' dB', m.noise_db, 90);\n        break;\n    case 'waste':\n        if (m.fill_level >= 95) out = fire('bin_overflow', 'medium', 'Waste bin almost full: ' + m.fill_level + '%', m.fill_level, 95);\n        break;\n    case 'parking':\n        if (m.duration_min >= 1440) out = fire('parking_sensor_stuck', 'low', 'Parking sensor possibly stuck (' + m.duration_min + ' min)', m.duration_min, 1440);\n        break;\n    case 'lighting':\n        if (r.status === 'anomaly') out = fire('lighting_fault', 'low', 'Street light fault detected', m.power_w, null);\n        break;\n}\nreturn out;\n",
+    "outputs": 1,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 620,
+    "y": 280,
+    "wires": [
+      [
+        "httpAlert"
+      ]
+    ]
+  },
+  {
+    "id": "httpAlert",
+    "type": "http request",
+    "z": "tab1",
+    "name": "POST /alerts",
+    "method": "POST",
+    "ret": "obj",
+    "paytoqs": "ignore",
+    "url": "http://ai-service:8000/alerts",
+    "persist": true,
+    "tls": "",
+    "proxy": "",
+    "authType": "",
+    "x": 870,
+    "y": 280,
+    "wires": [
+      [
+        "alertDbg"
+      ]
+    ]
+  },
+  {
+    "id": "insertDbg",
+    "type": "debug",
+    "z": "tab1",
+    "name": "ingest result",
+    "active": false,
+    "tosidebar": true,
+    "complete": "payload",
+    "targetType": "msg",
+    "x": 1120,
+    "y": 160,
+    "wires": []
+  },
+  {
+    "id": "alertDbg",
+    "type": "debug",
+    "z": "tab1",
+    "name": "alert result",
+    "active": true,
+    "tosidebar": true,
+    "complete": "payload",
+    "targetType": "msg",
+    "x": 1110,
+    "y": 280,
+    "wires": []
+  },
+  {
+    "id": "parkingTick",
+    "type": "inject",
+    "z": "tab1",
+    "name": "parking check every 30s",
+    "props": [
+      {
+        "p": "trigger",
+        "v": "parking",
+        "vt": "str"
+      }
+    ],
+    "repeat": "30",
+    "crontab": "",
+    "once": true,
+    "onceDelay": "20",
+    "topic": "",
+    "x": 170,
+    "y": 440,
+    "wires": [
+      [
+        "parkingFull"
+      ]
+    ]
+  },
+  {
+    "id": "parkingFull",
+    "type": "function",
+    "z": "tab1",
+    "name": "rule: parking area full",
+    "func": "\n// Aggregate rule: raise an alert when a district's parking is near capacity.\n// Runs on a timer over the occupancy map maintained by the rules node.\nconst pk = flow.get('parking') || {};\nconst now = Date.now();\nconst COOLDOWN = 600000;   // 10 min per district\nconst THRESHOLD = 0.85;    // 85% occupied\nconst MIN_SENSORS = 10;    // ignore districts with too few bays sampled\nconst out = [];\n\nfor (const district in pk) {\n    const bays = pk[district];\n    const ids = Object.keys(bays);\n    if (ids.length < MIN_SENSORS) { continue; }\n    const occupied = ids.reduce((s, id) => s + (bays[id] ? 1 : 0), 0);\n    const rate = occupied / ids.length;\n    if (rate < THRESHOLD) { continue; }\n\n    const key = 'pfull_' + district;\n    const last = flow.get(key) || 0;\n    if (now - last < COOLDOWN) { continue; }\n    flow.set(key, now);\n\n    const pct = Math.round(rate * 100);\n    out.push({\n        payload: {\n            district: district,\n            sensor_type: 'parking',\n            rule: 'parking_area_full',\n            level: rate >= 0.95 ? 'high' : 'medium',\n            message: 'Parking near capacity in ' + district + ': ' + pct +\n                     '% occupied (' + occupied + '/' + ids.length + ' bays)',\n            value: pct,\n            threshold: 85\n        },\n        headers: { 'Content-Type': 'application/json' }\n    });\n}\n// All district alerts on a single output.\nreturn [out];\n",
+    "outputs": 1,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 470,
+    "y": 440,
+    "wires": [
+      [
+        "httpAlert"
+      ]
+    ]
+  },
+  {
+    "id": "catch1",
+    "type": "catch",
+    "z": "tab1",
+    "name": "errors",
+    "scope": null,
+    "uncaught": false,
+    "x": 620,
+    "y": 360,
+    "wires": [
+      [
+        "catchDbg"
+      ]
+    ]
+  },
+  {
+    "id": "catchDbg",
+    "type": "debug",
+    "z": "tab1",
+    "name": "flow errors",
+    "active": true,
+    "tosidebar": true,
+    "complete": "true",
+    "targetType": "full",
+    "x": 850,
+    "y": 360,
+    "wires": []
+  }
+]

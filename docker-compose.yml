@@ -1,0 +1,202 @@
+# ─────────────────────────────────────────────────────────────
+# Smart City Digital Twin — full stack orchestration
+#   simulator → mosquitto → node-red → timescaledb
+#                                   ↘ ai-service → dashboard
+#                                     timescaledb → grafana
+# ─────────────────────────────────────────────────────────────
+name: smart-city
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2.0
+    container_name: sc-mosquitto
+    restart: unless-stopped
+    ports:
+      - "${MQTT_PORT:-1883}:1883"
+      - "${MQTT_WS_PORT:-9001}:9001"
+    volumes:
+      - ./infra/mosquitto/config:/mosquitto/config:ro
+      - mosquitto_data:/mosquitto/data
+      - mosquitto_log:/mosquitto/log
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -h localhost -t '$$SYS/#' -C 1 -u $${MQTT_ADMIN_USER} -P $${MQTT_ADMIN_PASSWORD} -W 3 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    entrypoint: ["/bin/sh", "/mosquitto/config/entrypoint.sh"]
+    environment:
+      MQTT_ADMIN_USER: ${MQTT_ADMIN_USER}
+      MQTT_ADMIN_PASSWORD: ${MQTT_ADMIN_PASSWORD}
+      MQTT_SIM_USER: ${MQTT_SIM_USER}
+      MQTT_SIM_PASSWORD: ${MQTT_SIM_PASSWORD}
+      MQTT_NODERED_USER: ${MQTT_NODERED_USER}
+      MQTT_NODERED_PASSWORD: ${MQTT_NODERED_PASSWORD}
+    networks: [sc-net]
+
+  timescaledb:
+    image: timescale/timescaledb:2.15.3-pg16
+    container_name: sc-timescaledb
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - timescale_data:/var/lib/postgresql/data
+      - ./infra/timescaledb/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [sc-net]
+
+  node-red:
+    image: nodered/node-red:4.0
+    container_name: sc-node-red
+    restart: unless-stopped
+    user: root
+    environment:
+      TZ: UTC
+      MQTT_HOST: ${MQTT_HOST}
+      MQTT_PORT: ${MQTT_PORT}
+      MQTT_NODERED_USER: ${MQTT_NODERED_USER}
+      MQTT_NODERED_PASSWORD: ${MQTT_NODERED_PASSWORD}
+      PGHOST: timescaledb
+      PGUSER: ${POSTGRES_USER}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB}
+      AI_SERVICE_URL: http://ai-service:8000
+    ports:
+      - "${NODERED_PORT:-1880}:1880"
+    volumes:
+      - ./infra/node-red/data:/data
+    depends_on:
+      mosquitto:
+        condition: service_started
+      timescaledb:
+        condition: service_healthy
+    networks: [sc-net]
+
+  simulator:
+    build:
+      context: ./services/simulator
+    container_name: sc-simulator
+    restart: unless-stopped
+    environment:
+      MQTT_HOST: ${MQTT_HOST}
+      MQTT_PORT: ${MQTT_PORT}
+      MQTT_SIM_USER: ${MQTT_SIM_USER}
+      MQTT_SIM_PASSWORD: ${MQTT_SIM_PASSWORD}
+      SIM_TOTAL_DEVICES: ${SIM_TOTAL_DEVICES}
+      SIM_DISTRICTS: ${SIM_DISTRICTS}
+      SIM_PUBLISH_INTERVAL_SEC: ${SIM_PUBLISH_INTERVAL_SEC}
+      SIM_FAILURE_RATE: ${SIM_FAILURE_RATE}
+      SIM_ANOMALY_RATE: ${SIM_ANOMALY_RATE}
+      SIM_SEED: ${SIM_SEED}
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}
+    depends_on:
+      mosquitto:
+        condition: service_started
+      timescaledb:
+        condition: service_healthy
+    networks: [sc-net]
+
+  ai-service:
+    build:
+      context: ./services/ai-service
+    container_name: sc-ai-service
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_ALGORITHM: ${JWT_ALGORITHM}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES}
+      MQTT_HOST: ${MQTT_HOST}
+      MQTT_PORT: ${MQTT_PORT}
+      MQTT_USER: ${MQTT_ADMIN_USER}
+      MQTT_PASSWORD: ${MQTT_ADMIN_PASSWORD}
+      SMTP_HOST: ${SMTP_HOST}
+      SMTP_PORT: ${SMTP_PORT}
+      SMTP_TLS: ${SMTP_TLS}
+      SMTP_USER: ${SMTP_USER}
+      SMTP_PASSWORD: ${SMTP_PASSWORD}
+      ALERT_FROM_EMAIL: ${ALERT_FROM_EMAIL}
+      ALERT_TO_EMAIL: ${ALERT_TO_EMAIL}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN}
+      TWILIO_FROM_NUMBER: ${TWILIO_FROM_NUMBER}
+      ALERT_TO_PHONE: ${ALERT_TO_PHONE}
+    ports:
+      - "${AI_PORT:-8000}:8000"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      mosquitto:
+        condition: service_started
+      mailpit:
+        condition: service_started
+    networks: [sc-net]
+
+  dashboard:
+    build:
+      context: ./services/dashboard
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
+        NEXT_PUBLIC_MQTT_WS_URL: ${NEXT_PUBLIC_MQTT_WS_URL}
+    container_name: sc-dashboard
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
+      NEXT_PUBLIC_MQTT_WS_URL: ${NEXT_PUBLIC_MQTT_WS_URL}
+    ports:
+      - "${DASHBOARD_PORT:-3000}:3000"
+    depends_on:
+      - ai-service
+    networks: [sc-net]
+
+  mailpit:
+    image: axllent/mailpit:v1.20
+    container_name: sc-mailpit
+    restart: unless-stopped
+    environment:
+      MP_MAX_MESSAGES: "5000"
+      MP_SMTP_AUTH_ACCEPT_ANY: "true"
+      MP_SMTP_AUTH_ALLOW_INSECURE: "true"
+    ports:
+      - "${MAILPIT_UI_PORT:-8025}:8025"   # web inbox
+    networks: [sc-net]
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    container_name: sc-grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      PG_HOST: timescaledb:5432
+      PG_DB: ${POSTGRES_DB}
+      PG_USER: ${POSTGRES_USER}
+      PG_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "${GRAFANA_PORT:-3001}:3000"
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    networks: [sc-net]
+
+networks:
+  sc-net:
+    driver: bridge
+
+volumes:
+  mosquitto_data:
+  mosquitto_log:
+  timescale_data:
+  grafana_data:

@@ -1,0 +1,24 @@
+# env
+.env
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# node
+node_modules/
+.next/
+npm-debug.log*
+
+# node-red runtime artifacts (keep flows + settings, ignore generated state)
+infra/node-red/data/.config.*
+infra/node-red/data/.sessions.json
+infra/node-red/data/.flows.json.backup
+infra/node-red/data/node_modules/
+infra/node-red/data/lib/
+infra/node-red/data/.npm/
+
+# os
+.DS_Store

@@ -1,0 +1,20 @@
+# ACL template — rendered to /mosquitto/data/aclfile by entrypoint.sh
+# Topic hierarchy:  city/{district}/{sensor_type}/{device_id}
+
+# Admin / monitoring: full access incl. broker $SYS stats
+user __ADMIN__
+topic readwrite #
+topic read $SYS/#
+
+# Simulator: may only publish device telemetry and read its own commands
+user __SIM__
+topic write city/+/+/+
+topic write city/+/+/+/status
+topic read city/+/+/+/cmd
+
+# Node-RED: subscribes to all telemetry, publishes commands & alerts
+user __NODERED__
+topic read city/#
+topic write city/+/+/+/cmd
+topic write alerts/#
+topic write twin/#

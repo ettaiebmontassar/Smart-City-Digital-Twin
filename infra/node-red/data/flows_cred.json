@@ -1,0 +1,6 @@
+{
+    "broker1": {
+        "user": "nodered",
+        "password": "nodered_pass"
+    }
+}
